@@ -30,9 +30,10 @@ torch.manual_seed(0)
 # ============================================================================
 TRAIN_DIR = "run_v72"          # training directory with model ckpt and latent codes
 CKPT = "2500"                  # checkpoint to analyze
-split = "train"                # "train", "val" or "test"
-fast_mode = True               # True = PointNet encoder (+ refinement), False = 2-phase latent optimization (slow)
-encoder_path = TRAIN_DIR + "/encoder/checkpoints/encoder.pt"   # fast mode only
+split = "val"                # "train", "val" or "test"
+fast_mode = False               # True = PointNet encoder (+ refinement), False = 2-phase latent optimization (slow)
+#encoder_path = TRAIN_DIR + "/encoder/checkpoints/encoder.pt"   # fast mode only
+encoder_path = TRAIN_DIR + "/encoder/checkpoints/encoder_fossil.pt"   # fast mode only: encoder.pt (crops) or encoder_fossil.pt (+ fossil pairs)
 N_TRIALS = 15                  # grid search trials
 N_TRIAL_INF = 30               # meshes per grid search trial
 N_FINAL_INF = 50               # meshes for final inference with the best cfg
@@ -41,7 +42,7 @@ downsample_experiment = False  # True = score every model on the run_v72 partial
 # Fossils
 fossils = True                 # True = score synthetic fossils against their intact meshes
 preprocessed = True           # True = preprocessed (smoothed, hole-filled) fossils; also masks broken SDF samples
-perturbed = True              # True = perturbed + realigned fossils
+perturbed = False              # True = perturbed + realigned fossils
 stage = "aligned_mw_lms_per_foss_cover"   # perturbed only:
                                #   "aligned"        = landmark alignment (align_model_to_ssm.py)
                                #   "aligned_mw_lms" = MorphoWeave, surface + landmarks
@@ -60,7 +61,8 @@ MODEL_PATH = TRAIN_DIR + '/model/' + CKPT + '.pth'
 PARTIAL_DIR = "run_v72" if downsample_experiment else TRAIN_DIR
 val_sum_fn = PARTIAL_DIR + "/shape_completion/meshes/partial_meshing_summary.json"
 encoder_ckpt = os.path.abspath(encoder_path)
-OUTDIR = TRAIN_DIR + ("/shape_completion/fine_tuning_encoder" if fast_mode else "/shape_completion/fine_tuning")
+enc_tag = os.path.splitext(os.path.basename(encoder_path))[0]          # in the run name, so encoders don't share a folder
+OUTDIR = TRAIN_DIR + ("/shape_completion/fine_tuning_" + enc_tag if fast_mode else "/shape_completion/fine_tuning")
 
 SNAP = fossils                          # rigidly snap each completion onto the input fossil (fixes NSM placement offset)
 MASK_BROKEN = fossils and preprocessed  # leave out SDF samples whose nearest fossil surface is broken
