@@ -30,15 +30,15 @@ CKPT = "2500"                  # checkpoint to analyze
 split = "test"                 # split to evaluate: "train", "val" or "test"
 N_INF = "all"                  # meshes to run, or "all"
 fast_mode = True               # True = PointNet encoder (+ refinement), False = 2-phase latent optimization (slow)
-encoder_path = TRAIN_DIR + "/encoder/checkpoints/encoder.pt"   # fast mode only
+encoder_path = TRAIN_DIR + "/encoder/checkpoints/encoder_fossil.pt"   # fast mode only: encoder.pt (crops) or encoder_fossil.pt (+ fossil pairs)
 LOAD_BEST_CFG_FROM_CSV = True  # False = manual cfg below
 downsample_experiment = False  # True = score every model on one common set of meshes (run_v72 partials)
 
 # Fossils: set these exactly as in the grid search run the best cfg comes from
 fossils = True                 # True = score synthetic fossils against their intact meshes
-preprocessed = False           # True = preprocessed (smoothed, hole-filled) fossils; also masks broken SDF samples
+preprocessed = True           # True = preprocessed (smoothed, hole-filled) fossils; also masks broken SDF samples
 perturbed = True               # True = perturbed + realigned fossils
-stage = "aligned_mw_surf_per_foss_cover"   # perturbed only:
+stage = "aligned_mw_lms_per_foss_cover"   # perturbed only:
                                #   "aligned"        = landmark alignment (align_model_to_ssm.py)
                                #   "aligned_mw_lms" = MorphoWeave, surface + landmarks
                                #   "aligned_mw_surf"= MorphoWeave, surface only
@@ -57,12 +57,13 @@ MESH_LIST = "common_eval_meshes.json" if downsample_experiment else None
 PARTIAL_DIR = "run_v72" if downsample_experiment else TRAIN_DIR
 val_sum_fn = PARTIAL_DIR + "/shape_completion/meshes/partial_meshing_summary.json"
 encoder_ckpt = os.path.abspath(encoder_path)
+enc_tag = os.path.splitext(os.path.basename(encoder_path))[0]          # in the run name, as in the grid search
 
 # Grid search run name, built the same way as in shape_completion_grid_search.py
 SNAP = fossils                          # rigidly snap each completion onto the input fossil
 MASK_BROKEN = fossils and preprocessed  # leave out SDF samples whose nearest fossil surface is broken
 SELECT_BY = "mean_chamfer_filled" if fossils else "mean_cd"
-GRID_RUN = "fine_tuning_encoder" if fast_mode else "fine_tuning"
+GRID_RUN = "fine_tuning_" + enc_tag if fast_mode else "fine_tuning"
 if fossils:
     if not perturbed:
         stage = "orig"
@@ -79,7 +80,7 @@ if MASK_BROKEN:
     GRID_RUN += "_nobroken"
 if fossils:
     BEST_CFG_CSV = f"{TRAIN_DIR}/shape_completion/{GRID_RUN}/{GRID_SPLIT}/trial_scores.csv"
-    tag = GRID_RUN.split("fine_tuning_encoder" if fast_mode else "fine_tuning", 1)[1]   # run settings, in the output name
+    tag = GRID_RUN.split("fine_tuning_" + enc_tag if fast_mode else "fine_tuning", 1)[1]   # run settings, in the output name
 else:
     BEST_CFG_CSV = f"{TRAIN_DIR}/shape_completion/{GRID_RUN}/trial_scores.csv"
     tag = "_common" if downsample_experiment else ""
@@ -163,7 +164,7 @@ else:
 # Build outfpath
 outfpath = TRAIN_DIR + '/shape_completion/evaluation/'
 os.makedirs(outfpath, exist_ok=True)
-mode_name = "encoder" if fast_mode else "2phase"
+mode_name = enc_tag if fast_mode else "2phase"   # encoder name in the file, so encoders don't overwrite each other
 summary_df_fpath = outfpath + f"{mode_name}_{split}{tag}_chamfer.csv"
 COLS = ["mesh", "chamfer", "gt_path",
         "intact_frac", "chamfer_intact", "l1_intact", "chamfer_filled", "l1_filled",
