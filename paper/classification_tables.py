@@ -184,11 +184,12 @@ def paper_table(summary, levels=TABLE_LEVELS, latents=TABLE_LATENTS,
         blocks.append(pd.DataFrame(rows))
     return pd.concat(blocks, ignore_index=True) if blocks else None
 
+EXCLUDE_TRAITS = ["burrowing"]   # life histories dropped as queries in S5 sensitivity rows
+
 def build_supplement(roots, outdir, quiet=False):
     """Tables S4 and S5, from the predictions of one condition.
 
-    Every split is included: the correlation between recall and specimen count
-    is only interpretable read across train, val and test together.
+    S5 also repeats each correlation with EXCLUDE_TRAITS vertebrae removed as queries.
     """
     per_class, corr = [], []
     for res in find_results(roots, "predictions.csv", eval_level=SUPP_EVAL,
@@ -199,7 +200,13 @@ def build_supplement(roots, outdir, quiet=False):
             continue
         meta = {"run": res.run, "split": res.split}
         per_class.append(sup.assign(**meta))
-        corr.extend(correlation_rows(sup, meta))
+        corr.extend(correlation_rows(sup, {**meta, "excluded": "none"}))
+
+        lh = df["life_history_true"].astype(str).str.lower()
+        sup_nb = class_support(df[~lh.isin(EXCLUDE_TRAITS)], SUPP_CATEGORY)
+        if sup_nb is not None and not sup_nb.empty:
+            corr.extend(correlation_rows(sup_nb,
+                                         {**meta, "excluded": ",".join(EXCLUDE_TRAITS)}))
     if not per_class:
         print(f"  no predictions.csv with eval_level={SUPP_EVAL} "
               f"latents={SUPP_LATENTS}; skipping S4 and S5", file=sys.stderr)
