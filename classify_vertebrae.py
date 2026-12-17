@@ -1,456 +1,271 @@
 """
-Unified vertebra classification script.
+Classify vertebrae by nearest-neighbour retrieval in NSM latent space.
 
-Supports:
-- Baseline distance-based classification
-- Hierarchy-aware parsing and optional supervised classifiers
-- Categorical or normalized spinal position evaluation
+Each mesh is encoded (PCA-initialized latent optimization), compared by cosine
+similarity to the training latents, and its top-5 nearest training vertebrae are
+reported with their species, genus, and position. If the mesh's own labels can be
+parsed from its filename, matches against those labels are also scored.
+
+The model is chosen by --run_name (e.g. run_v72 = baseline, run_v73c = contrastive,
+run_v73h = hierarchy).
 
 ARGUMENTS:
     --run_name TEXT
-        Training run directory containing model checkpoint files, latent codes,
-        and model_params_config.json. Default: run_v57a
+        Training run directory with model/, latent_codes/, and model_params_config.json.
+        Default: run_v72
 
     --checkpoint TEXT
-        Checkpoint epoch to load (example: 3000). If omitted, the script
-        automatically picks the highest numeric checkpoint in run_name/model/.
+        Checkpoint epoch to load. If not found, the script stops and lists the
+        checkpoints in run_name/model/.
+        Default: 2500
 
-    --mesh_source {train,val,test,random,single,shape_completion}
-        Which meshes to classify.
-        train/val/test: all meshes from the corresponding split in model_params_config.json.
-        random: N random meshes drawn from --mesh_split (requires --n_meshes).
-        single: one specific mesh via --mesh_file.
-        shape_completion: VTK files found under --shape_completion_dir, optionally
-        filtered to a single mesh subdirectory via --mesh_file. 
+    --mesh_source {train,val,test,random,single,shape_completion,folder}
+        train/val/test: all meshes in that split of model_params_config.json.
+        random: --n_meshes random meshes from the test split.
+        single: one mesh via --mesh_file.
+        shape_completion: VTKs under --shape_completion_dir (optionally one mesh's
+        subfolder via --mesh_file).
+        folder: all .vtk/.ply meshes in --mesh_dir.
         Default: random
 
-    --n_meshes INT
-        Number of meshes to sample. Used with --mesh_source random or
-        shape_completion when you want to subsample results. 
-        Default: 5
-
-    --mesh_file TEXT
-        Filename of a specific mesh. Used with --mesh_source single to select
-        one mesh, or with --mesh_source shape_completion to target that mesh's
-        prediction subdirectory. 
-        Default: None
-
-    --suffix TEXT
-        Suffix used in output file/folder names. 
-        Default: timestamp
-
-    --save_vtk {true,false}
-        Whether to reconstruct and save decoded VTK meshes for each classified
-        sample. 
-        Default: false
-
-    --classification_mode {baseline,hierarchy}
-        baseline: uses NSM helper label parsing and distance retrieval only.
-        hierarchy: uses hierarchy taxonomy parsing and adds genus fields.
-        Default: baseline
+    --mesh_dir TEXT          Folder of meshes (--mesh_source folder).
+    --mesh_file TEXT         One mesh (single) or one shape-completion subfolder.
+    --shape_completion_dir   Root of shape completion results. Default: shape_completion/predictions/
+    --n_meshes INT or "all"  Number of meshes for random/shape_completion/folder. Default: 5
 
     --position_mode {categorical,normalized}
-        categorical: uses region/label matching only.
-        normalized: computes continuous normalized position error using
-        vtk_name_to_mapping_v2.csv via vtk_parsing_logic. 
+        categorical: position matches if the vertebra label (e.g. T3) is identical.
+        normalized: position matches if, within the same region, the normalized
+        position (vtk_name_to_mapping_v2.csv) differs by at most one vertebra.
         Default: normalized
 
-    --enable_classifiers
-        If set (and classification_mode=hierarchy), trains supervised
-        classifiers (KNN, SVM, RF, MLP, LR) on training latents and reports
-        their predictions for each novel mesh.
+    --suffix TEXT    Optional suffix for output names (added with a leading _). Default: None
+    --save_vtk       Reconstruct and save each decoded latent as a VTK. Default: off
+    --save_plots     Save PCA and t-SNE plots of each mesh among the training latents. Default: off
 
-    --init {none,family,genus,species}
-        Initialization method for latent optimization.
-        none: PCA initialization from mean latent and top PCs.
-        family/genus/species: initialize from precomputed group-average latents
-        in run_name/latent_codes_average/<level>/mean_latents_by_<level>.npz.
-        Falls back to PCA if no match/file is found. 
-        Default: none
-
-    --latent_noise_std FLOAT
-        Standard deviation of Gaussian noise added to the initial latent code
-        before optimization. 
-        Default: 0.0
-
-    --sample_noise_std FLOAT
-        Standard deviation of Gaussian noise added to sampled xyz points before
-        latent optimization. 
-        Default: 0.0
+OUTPUT:
+    run_name/classify_vertebrae/results/summary_<position_mode>_<source>[_<suffix>].csv
+    (<source> = --mesh_dir folder name for folder, mesh filename for single, else mesh_source)
+    With --save_vtk / --save_plots, per-mesh outputs go to
+    run_name/classify_vertebrae/predictions_<position_mode>_<source>[_<suffix>]/<mesh>/.
+    One row per mesh with, for ranks 1-5, the neighbour's name, cosine distance,
+    species, genus, and position. For meshes with known labels (every source except
+    folder), the mesh's own labels and species/genus/position match flags are added.
+    --position_mode only affects this scoring.
 
 EXAMPLES:
-    python classify_vertebrae.py --run_name run_v57a
-    python classify_vertebrae.py --run_name run_v57a --classification_mode hierarchy --enable_classifiers
-    python classify_vertebrae.py --run_name run_v57a --position_mode categorical --checkpoint 3000
+    python classify_vertebrae.py --run_name run_v72 --mesh_source test --n_meshes all
+    python classify_vertebrae.py --run_name run_v73c --mesh_source test --position_mode categorical
+    python classify_vertebrae.py --run_name run_v72 --mesh_source folder --mesh_dir path/to/models --n_meshes all
 """
-
 import argparse
 import os
-from datetime import datetime
-from typing import Dict, Optional, Tuple
-import random as _random
+import random
 
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from NSM.datasets import SDFSamples
-from NSM.helper_funcs import (
-    convert_ply_to_vtk,
-    load_config,
-    load_model_and_latents,
-    parse_labels_from_filepaths,
-    find_shape_completion_files
-)
-from NSM.mesh import create_mesh, get_sdfs
-from NSM.optimization import get_top_k_pcs, pca_initialize_latent
-
-from hierarchy.classifiers import predict_classifiers, train_classifiers
+from NSM.helper_funcs import (convert_ply_to_vtk, load_config, load_model_and_latents,
+                              parse_labels_from_filepaths, find_shape_completion_files)
+from NSM.mesh import create_mesh
+from NSM.optimization import get_top_k_pcs, optimize_latent, build_sdf_dataset
+from NSM.plotting import plot_predictions
 from hierarchy.taxonomy import parse_taxonomy_from_filename
+from sklearn.decomposition import PCA
+from sklearn.manifold import TSNE
 
-def _latest_checkpoint(run_dir: str) -> str:
-    model_dir = os.path.join(run_dir, "model")
-    if not os.path.isdir(model_dir):
-        raise FileNotFoundError(f"Missing model directory: {model_dir}")
-    ckpts = []
-    for fname in os.listdir(model_dir):
-        stem, ext = os.path.splitext(fname)
-        if ext == ".pth" and stem.isdigit():
-            ckpts.append(int(stem))
-    if not ckpts:
-        raise FileNotFoundError(f"No numeric checkpoints found in: {model_dir}")
-    return str(max(ckpts))
+TOP_K = 5
 
+def parse_args():
+    p = argparse.ArgumentParser(description="NSM vertebra classification by nearest-neighbour retrieval")
+    p.add_argument("--run_name", default="run_v72")
+    p.add_argument("--checkpoint", default="2500")
+    p.add_argument("--mesh_source", default="random",
+                   choices=["train", "val", "test", "random", "single", "shape_completion", "folder"])
+    p.add_argument("--mesh_dir", default=None)
+    p.add_argument("--mesh_file", default=None)
+    p.add_argument("--shape_completion_dir", default="shape_completion/predictions/")
+    p.add_argument("--n_meshes", type=lambda x: None if x.lower() == "all" else int(x), default=5)
+    p.add_argument("--position_mode", choices=["categorical", "normalized"], default="normalized")
+    p.add_argument("--suffix", default=None)
+    p.add_argument("--save_vtk", action="store_true")
+    p.add_argument("--save_plots", action="store_true")
+    return p.parse_args()
 
-def _parse_args():
-    parser = argparse.ArgumentParser(description="Unified NSM vertebrae classification")
-    parser.add_argument("--run_name", type=str, default="run_v57a")
-    parser.add_argument("--mesh_source", choices=["random", "single", "test", "train", "val", "shape_completion"],
-                        default="random", help=("random: N random meshes from --test."
-                                               "single: one mesh via --mesh_file."
-                                               "test: test paths from config"
-                                               "train: train paths from config"
-                                               "val: val paths from config "
-                                               "shape_completion: VTKs found under --shape_completion_dir."),)
-    parser.add_argument("--n_meshes", type=int, default=5, help="Used with --mesh_source random.")
-    parser.add_argument("--mesh_file", type=str, default=None, help="Used with --mesh_source single.")
-    parser.add_argument("--shape_completion_dir", type=str, default="shape_completion/predictions/",
-                        help="Root dir for shape completion results. Used with --mesh_source shape_completion.",)
-    parser.add_argument("--checkpoint", type=str, default=None, help="If omitted, uses latest.")
-    parser.add_argument("--suffix", type=str, default=datetime.now().strftime("%Y-%m-%d_%H%M%S"))
-    parser.add_argument("--save_vtk", type=lambda x: x.lower() != "false", default=False)
-
-    parser.add_argument("--classification_mode", choices=["baseline", "hierarchy"], default="baseline")
-    parser.add_argument("--position_mode", choices=["categorical", "normalized"], default="normalized")
-    parser.add_argument("--enable_classifiers", action="store_true")
-
-    parser.add_argument("--init", choices=["none", "family", "genus", "species"], default="none")
-    parser.add_argument("--latent_noise_std", type=float, default=0.0)
-    parser.add_argument("--sample_noise_std", type=float, default=0.0)
-    return parser.parse_args()
-
-
-def _load_taxonomic_latents(run_dir: str, level: str) -> Optional[Dict[str, np.ndarray]]:
-    if level == "none":
-        return None
-    npz_path = os.path.join(run_dir, "latent_codes_average", level, f"mean_latents_by_{level}.npz")
-    if not os.path.exists(npz_path):
-        return None
-    data = np.load(npz_path)
-    return {name: latent for name, latent in zip(data[level], data["latents"])}
-
-
-def _init_latent(
-    mesh_path: str,
-    init_method: str,
-    taxonomic_latents: Optional[Dict[str, np.ndarray]],
-    mean_latent: torch.Tensor,
-    latent_codes: torch.Tensor,
-    top_k_reg: int,
-    device: str,
-) -> Tuple[torch.Tensor, str]:
-    if init_method == "none":
-        return pca_initialize_latent(mean_latent, latent_codes, top_k=top_k_reg), "pca_mean"
-
-    parsed = parse_taxonomy_from_filename(os.path.basename(mesh_path))
-    if parsed is None or taxonomic_latents is None:
-        return pca_initialize_latent(mean_latent, latent_codes, top_k=top_k_reg), "pca_fallback"
-
-    key = parsed.get(init_method)
-    if key in taxonomic_latents:
-        return torch.from_numpy(taxonomic_latents[key]).float().unsqueeze(0).to(device), key
-    return pca_initialize_latent(mean_latent, latent_codes, top_k=top_k_reg), "pca_fallback"
-
-
-def _optimize_latent(
-    decoder,
-    points: torch.Tensor,
-    sdf_vals: torch.Tensor,
-    init_latent: torch.Tensor,
-    latent_noise_std: float,
-    device: str,
-    iters: int = 1000,
-    lr: float = 1e-3,
-):
-    latent = init_latent.clone().detach()
-    if latent_noise_std > 0:
-        latent = latent + torch.randn_like(latent) * latent_noise_std
-    latent = latent.to(device).requires_grad_()
-    optimizer = torch.optim.Adam([latent], lr=lr)
-
-    points = points.to(device)
-    sdf_vals = sdf_vals.to(device)
-    decoder = decoder.to(device)
-
-    for _ in range(iters):
-        optimizer.zero_grad()
-        inputs = torch.cat([latent.expand(points.shape[0], -1), points], dim=1)
-        pred_sdf = decoder(inputs)
-        loss = F.l1_loss(pred_sdf.squeeze(), sdf_vals.squeeze())
-        loss.backward()
-        optimizer.step()
-    return latent.detach()
-
-
-def _build_inference_dataset(config: dict, mesh_path: str):
-    return SDFSamples(
-        list_mesh_paths=[mesh_path],
-        multiprocessing=False,
-        subsample=config["samples_per_object_per_batch"],
-        print_filename=True,
-        n_pts=config["n_pts_per_object"],
-        p_near_surface=config["percent_near_surface"],
-        p_further_from_surface=config["percent_further_from_surface"],
-        sigma_near=config["sigma_near"],
-        sigma_far=config["sigma_far"],
-        rand_function=config["random_function"],
-        center_pts=config["center_pts"],
-        norm_pts=config["normalize_pts"],
-        reference_mesh=None,
-        verbose=config["verbose"],
-        save_cache=config["cache"],
-        equal_pos_neg=config["equal_pos_neg"],
-        fix_mesh=config["fix_mesh"],
-    )
-
-
-def _extract_hierarchy_labels(fname: str):
-    parsed = parse_taxonomy_from_filename(fname)
-    if not parsed:
-        return None, None, None
-    return parsed.get("species"), parsed.get("genus"), parsed.get("position")
-
-def _resolve_mesh_paths(args, config: dict) -> list[str]:
-    split_map = {"train": "list_mesh_paths", "val":   "val_paths", "test":  "test_paths",}
-
-    if args.mesh_source in split_map:
-        return config[split_map[args.mesh_source]]
-
+def resolve_mesh_paths(args, config):
+    n = args.n_meshes
+    splits = {"train": "list_mesh_paths", "val": "val_paths", "test": "test_paths"}
+    if args.mesh_source in splits:
+        return config[splits[args.mesh_source]]
     if args.mesh_source == "random":
-        split_paths = config.get("test_paths", config["list_mesh_paths"])
-        return _random.sample(split_paths, min(args.n_meshes, len(split_paths)))
-
+        paths = config.get("test_paths", config["list_mesh_paths"])
+        return paths if n is None else random.sample(paths, min(n, len(paths)))
     if args.mesh_source == "single":
         if not args.mesh_file:
-            raise ValueError("--mesh_source single requires --mesh_file")
-        all_paths = sum(config[k] for k in split_map.values() if k in config)
-        match = next((p for p in all_paths if os.path.basename(p) == args.mesh_file), None)
-        return [match if match else args.mesh_file]
-
+            raise SystemExit("--mesh_source single requires --mesh_file")
+        all_paths = sum((config[k] for k in splits.values() if k in config), [])
+        return [next((p for p in all_paths if os.path.basename(p) == args.mesh_file), args.mesh_file)]
     if args.mesh_source == "shape_completion":
-        target_dir = args.shape_completion_dir
+        d = args.shape_completion_dir
         if args.mesh_file:
-            target_dir = os.path.join(target_dir, os.path.splitext(args.mesh_file)[0])
-        paths = find_shape_completion_files(target_dir)
-        if args.n_meshes and len(paths) > args.n_meshes:
-            paths = _random.sample(paths, args.n_meshes)
-        return paths
-
-    raise ValueError(f"Unknown mesh_source: {args.mesh_source}")
-
+            d = os.path.join(d, os.path.splitext(args.mesh_file)[0])
+        paths = find_shape_completion_files(d)
+        return paths if n is None or len(paths) <= n else random.sample(paths, n)
+    if args.mesh_source == "folder":
+        if not args.mesh_dir:
+            raise SystemExit("--mesh_source folder requires --mesh_dir")
+        files = sorted(os.listdir(args.mesh_dir))
+        vtks = {os.path.splitext(f)[0] for f in files if f.lower().endswith(".vtk")}
+        # take .vtk; take .ply only if there is no .vtk of the same name
+        paths = [os.path.join(args.mesh_dir, f) for f in files
+                 if f.lower().endswith(".vtk") or (f.lower().endswith(".ply") and os.path.splitext(f)[0] not in vtks)]
+        return paths if n is None or len(paths) <= n else random.sample(paths, n)
 
 def main():
-    args = _parse_args()
-    run_dir = args.run_name
-    ckpt = args.checkpoint if args.checkpoint else _latest_checkpoint(run_dir)
+    args = parse_args()
+    run_dir, ckpt = args.run_name, args.checkpoint
 
+    # Model and latents
     config = load_config(config_path=f"{run_dir}/model_params_config.json")
     device = config.get("device", "cuda:0")
-    model_path = f"{run_dir}/model/{ckpt}.pth"
-    lc_path = f"{run_dir}/latent_codes/{ckpt}.pth"
-
+    model_path, lc_path = f"{run_dir}/model/{ckpt}.pth", f"{run_dir}/latent_codes/{ckpt}.pth"
+    if not (os.path.exists(model_path) and os.path.exists(lc_path)):
+        model_dir = f"{run_dir}/model"
+        found = sorted(os.listdir(model_dir)) if os.path.isdir(model_dir) else []
+        raise SystemExit(f"Checkpoint {ckpt} not found ({model_path} / {lc_path}).\n"
+                         f"Found in {model_dir}: {found}\nSpecify one with --checkpoint.")
     model, _, latent_codes = load_model_and_latents(model_path, lc_path, config, device)
     mean_latent = latent_codes.mean(dim=0, keepdim=True)
     _, top_k_reg = get_top_k_pcs(latent_codes, threshold=0.95)
+    train_latents = latent_codes.detach().to(device).float()
+    train_files = [os.path.basename(p) for p in config["list_mesh_paths"]]
 
-    train_paths = config["list_mesh_paths"]
-    train_files = [os.path.basename(p) for p in train_paths]
-    mesh_paths = _resolve_mesh_paths(args, config)
+    # Score matches only for meshes with known labels (not new/out-of-distribution folders)
+    score = args.mesh_source != "folder"
 
-    position_mapper = None
-    norm_pos_map = {}
-    if args.position_mode == "normalized":
-        counts_csv = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vtk_name_to_mapping_v2.csv")
-        if os.path.exists(counts_csv):
-            norm_pos_df = pd.read_csv(counts_csv)
-            norm_pos_map = dict(zip(norm_pos_df["vtk_name"], norm_pos_df["normalized_position"]))
-            # Compute average step size (1 vertebra worth of normalized position)
-            avg_vertebra_step = (1.0 / norm_pos_df["Total Vert"]).mean()
+    # Normalized positions (only when scoring with --position_mode normalized)
+    norm_pos, step = {}, None
+    if score and args.position_mode == "normalized":
+        csv = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vtk_name_to_mapping_v2.csv")
+        if not os.path.exists(csv):
+            raise SystemExit(f"--position_mode normalized needs {csv}")
+        df = pd.read_csv(csv)
+        norm_pos = dict(zip(df["vtk_name"], df["normalized_position"]))
+        step = (1.0 / df["Total Vert"]).mean()   # one vertebra in normalized units
 
-    taxonomic_latents = _load_taxonomic_latents(run_dir, args.init)
+    # Meshes and outputs
+    mesh_paths = resolve_mesh_paths(args, config)
 
-    clf_models = None
-    if args.enable_classifiers and args.classification_mode == "hierarchy":
-        y_rows = []
-        x_rows = []
-        latents_np = latent_codes.detach().cpu().numpy()
-        for idx, f in enumerate(train_files):
-            species, genus, position = _extract_hierarchy_labels(f)
-            if species and genus and position:
-                y_rows.append([species, genus, position])
-                x_rows.append(latents_np[idx])
-        if len(y_rows) >= 2:
-            clf_models, _ = train_classifiers(np.array(x_rows), np.array(y_rows))
+    # Config paths may come from another machine: fall back to <mesh_dir or vertebrae_meshes>/<filename>
+    local_dir = args.mesh_dir or "vertebrae_meshes"
+    mesh_paths = [p if os.path.exists(p) else os.path.join(local_dir, os.path.basename(p)) for p in mesh_paths]
+    missing = [p for p in mesh_paths if not os.path.exists(p)]
+    if missing:
+        raise SystemExit(f"{len(missing)} mesh(es) not found, e.g. {missing[0]}")
 
+    print(f"Classifying {len(mesh_paths)} meshes")
+    if not mesh_paths:
+        raise SystemExit("No meshes found. Check --mesh_dir / --mesh_source.")
+    if args.mesh_source == "folder":
+        d = os.path.normpath(args.mesh_dir)
+        src = os.path.basename(os.path.dirname(d)) if os.path.basename(d) == "models" else os.path.basename(d)
+    elif args.mesh_source == "single":
+        src = os.path.splitext(os.path.basename(args.mesh_file))[0]
+    else:
+        src = args.mesh_source
+    sfx = f"_{args.suffix}" if args.suffix else ""
+    name = f"{args.position_mode}_{src}{sfx}".replace(" ", "_")   # source: folder name (folder), mesh filename (single), else mesh_source
     results_dir = f"{run_dir}/classify_vertebrae/results"
     os.makedirs(results_dir, exist_ok=True)
-    out_csv = os.path.join(results_dir, f"summary_{args.classification_mode}_{args.position_mode}_{args.suffix}.csv")
+    out_csv = os.path.join(results_dir, f"summary_{name}.csv")
 
-    summary = []
-    train_tensor = latent_codes.detach().to(device).float()
+    # PCA for plots is fit once on the training latents
+    if args.save_plots:
+        train_np = latent_codes.detach().cpu().numpy()
+        pca = PCA(n_components=2)
+        pca_coords = pca.fit_transform(train_np)
+
+    rows = []
     for mesh_path in mesh_paths:
-        if mesh_path.endswith(".ply"):
+        if mesh_path.lower().endswith(".ply"):
             _, mesh_path = convert_ply_to_vtk(mesh_path)
-
-        init_latent, init_source = _init_latent(
-            mesh_path, args.init, taxonomic_latents, mean_latent, latent_codes, top_k_reg, device
-        )
-
-        sdf_dataset = _build_inference_dataset(config, mesh_path)
-        sample, _ = sdf_dataset[0]
-        points = sample["xyz"].float().to(device)
-        if args.sample_noise_std > 0:
-            points = points + torch.randn_like(points) * args.sample_noise_std
-        sdf_vals = sample["gt_sdf"]
-
-        latent_novel = _optimize_latent(
-            model, points, sdf_vals, init_latent, args.latent_noise_std, device
-        )
-
-        with torch.no_grad():
-            novel_tensor = latent_novel.float().to(device)
-            sims = F.cosine_similarity(novel_tensor, train_tensor)
-            top5_idx = torch.argsort(sims, descending=True)[:5].cpu().numpy()
-            top5_dist = (1 - sims[top5_idx]).cpu().numpy()
-
-        top_names = [train_files[i] for i in top5_idx]
         mesh_name = os.path.basename(mesh_path)
+        out_dir = f"{run_dir}/classify_vertebrae/predictions_{name}/{os.path.splitext(mesh_name)[0]}"
 
-        if args.classification_mode == "hierarchy":
-            gt_species, gt_genus, gt_pos = _extract_hierarchy_labels(mesh_name)
-            pred_species, pred_genus, pred_pos = _extract_hierarchy_labels(top_names[0])
-        else:
-            gt_pair, _ = parse_labels_from_filepaths([mesh_name])
-            pred_pair, _ = parse_labels_from_filepaths([top_names[0]])
-            gt_species, gt_pos = gt_pair[0]
-            pred_species, pred_pos = pred_pair[0]
-            gt_genus = None
-            pred_genus = None
+        # Encode
+        points, sdf_vals, _, _ = build_sdf_dataset(mesh_path, config, config["n_pts_per_object"], device=device)
+        latent = optimize_latent(model, points, sdf_vals, config["latent_size"], top_k_reg,
+                                 mean_latent, latent_codes, device=device)
 
-        row = {
-            "mesh": mesh_name,
-            "init_source": init_source,
-            "top1_name": top_names[0],
-            "top1_distance": float(top5_dist[0]),
-            "top1_species_match": "yes" if gt_species and gt_species == pred_species else "no",
-            "top1_position_match": "yes" if gt_pos and pred_pos and gt_pos == pred_pos else "no",
-            "gt_species": gt_species,
-            "pred_species": pred_species,
-            "gt_position": gt_pos,
-            "pred_position": pred_pos,
-        }
-        if args.classification_mode == "hierarchy":
-            row["top1_genus_match"] = "yes" if gt_genus and gt_genus == pred_genus else "no"
-            row["gt_genus"] = gt_genus
-            row["pred_genus"] = pred_genus
+        # Nearest training latents by cosine similarity
+        with torch.no_grad():
+            sims = F.cosine_similarity(latent.float().to(device), train_latents)
+            top = torch.argsort(sims, descending=True)[:TOP_K].cpu().numpy()
+            dists = (1 - sims[top]).cpu().numpy()
 
-        if args.position_mode == "normalized" and norm_pos_map:
-            gt_norm = norm_pos_map.get(mesh_name)
-            pred_norm = norm_pos_map.get(top_names[0])
-            same_region = (gt_pos and pred_pos and gt_pos[0].lower() == pred_pos[0].lower())
-            row["gt_norm_position"] = gt_norm
-            row["pred_norm_position"] = pred_norm
-            if same_region and gt_norm is not None and pred_norm is not None:
-                abs_err = abs(gt_norm - pred_norm)
-                row["top1_norm_abs_error"] = abs_err
-                row["top1_position_match"] = "yes" if abs_err <= avg_vertebra_step else "no"
-            else:
-                row["top1_norm_abs_error"] = "NA_region_mismatch"
-                row["top1_position_match"] = "no"
+        # One row per mesh: neighbours (and, for meshes with known labels, match scoring)
+        row = {"mesh": mesh_name}
+        if score:
+            parsed, _ = parse_labels_from_filepaths([mesh_name])
+            gt_species, gt_pos = parsed[0]
+            gt_genus = (parse_taxonomy_from_filename(mesh_name) or {}).get("genus")
+            gt_norm = norm_pos.get(mesh_name)
+            row.update({"gt_species": gt_species, "gt_genus": gt_genus, "gt_position": gt_pos})
+        for rank, (i, dist) in enumerate(zip(top, dists), start=1):
+            nb = train_files[i]
+            parsed, _ = parse_labels_from_filepaths([nb])
+            sp, po = parsed[0]
+            ge = (parse_taxonomy_from_filename(nb) or {}).get("genus")
+            row.update({f"top{rank}_name": nb, f"top{rank}_distance": float(dist),
+                        f"top{rank}_species": sp, f"top{rank}_genus": ge, f"top{rank}_position": po})
+            if not score:
+                continue
 
-        for rank, (name, dist) in enumerate(zip(top_names, top5_dist), start=1):
-            row[f"top{rank}_name"] = name
-            row[f"top{rank}_distance"] = float(dist)
-
-            if args.classification_mode == "hierarchy":
-                r_species, r_genus, r_pos = _extract_hierarchy_labels(name)
-                row[f"top{rank}_genus"] = r_genus
-            else:
-                pair, _ = parse_labels_from_filepaths([name])
-                r_species, r_pos = pair[0]
-                r_genus = None
-
-            row[f"top{rank}_species"] = r_species
-            row[f"top{rank}_position"] = r_pos
-            row[f"top{rank}_species_match"] = "yes" if gt_species and gt_species == r_species else "no"
-
-            if args.position_mode == "normalized" and norm_pos_map:
-                r_norm = norm_pos_map.get(name)
-                same_region = gt_pos and r_pos and gt_pos[0].lower() == r_pos[0].lower()
-                if same_region and gt_norm is not None and r_norm is not None:
-                    abs_err = abs(gt_norm - r_norm)
-                    row[f"top{rank}_norm_abs_error"] = abs_err
-                    row[f"top{rank}_position_match"] = "yes" if abs_err <= avg_vertebra_step else "no"
+            # Position match: categorical = same label; normalized = same region and within one vertebra
+            pos_ok, pos_err = "no", None
+            if gt_pos and po:
+                if args.position_mode == "categorical":
+                    pos_ok = "yes" if gt_pos == po else "no"
                 else:
-                    row[f"top{rank}_norm_abs_error"] = "NA_region_mismatch"
-                    row[f"top{rank}_position_match"] = "no"
-            else:
-                row[f"top{rank}_position_match"] = "yes" if gt_pos and r_pos and gt_pos == r_pos else "no"
+                    nb_norm = norm_pos.get(nb)
+                    if gt_pos[0].lower() == po[0].lower() and gt_norm is not None and nb_norm is not None:
+                        pos_err = abs(gt_norm - nb_norm)
+                        pos_ok = "yes" if pos_err <= step else "no"
+                    else:
+                        pos_err = "NA_region_mismatch"
+            row.update({f"top{rank}_species_match": "yes" if gt_species and sp == gt_species else "no",
+                        f"top{rank}_genus_match": "yes" if gt_genus and ge == gt_genus else "no",
+                        f"top{rank}_position_match": pos_ok})
+            if args.position_mode == "normalized":
+                row[f"top{rank}_norm_abs_error"] = pos_err
+        rows.append(row)
+        pd.DataFrame(rows).to_csv(out_csv, index=False)   # saved after each mesh
 
-        if clf_models is not None:
-            preds, _, _ = predict_classifiers(clf_models, latent_novel.detach().cpu().numpy())
-            for clf_name, clf_pred in preds.items():
-                row[f"{clf_name}_pred_species"] = clf_pred[0][0]
-                row[f"{clf_name}_pred_genus"] = clf_pred[0][1]
-                row[f"{clf_name}_pred_position"] = clf_pred[0][2]
-
-        summary.append(row)
-
-        if args.save_vtk:
-            out_dir = f"{run_dir}/classify_vertebrae/predictions_{args.suffix}/{os.path.splitext(mesh_name)[0]}"
+        if args.save_vtk or args.save_plots:
             os.makedirs(out_dir, exist_ok=True)
-            mesh_out = create_mesh(
-                decoder=model,
-                latent_vector=latent_novel,
-                n_pts_per_axis=256,
-                voxel_origin=(-1.0, -1.0, -1.0),
-                voxel_size=2.0 / 255,
-                path_original_mesh=None,
-                offset=np.array([0.0, 0.0, 0.0]),
-                scale=1.0,
-                icp_transform=None,
-                objects=1,
-                verbose=False,
-                device=device,
-            )
-            if isinstance(mesh_out, list):
-                mesh_out = mesh_out[0]
+
+        # Optional decoded mesh
+        if args.save_vtk:
+            mesh_out = create_mesh(decoder=model, latent_vector=latent, n_pts_per_axis=256,
+                                   voxel_origin=(-1.0, -1.0, -1.0), voxel_size=2.0 / 255,
+                                   path_original_mesh=None, offset=np.zeros(3), scale=1.0,
+                                   icp_transform=None, objects=1, verbose=False, device=device)
+            mesh_out = mesh_out[0] if isinstance(mesh_out, list) else mesh_out
             mesh_out.save(os.path.join(out_dir, f"{os.path.splitext(mesh_name)[0]}_decoded.vtk"))
 
-    pd.DataFrame(summary).to_csv(out_csv, index=False)
-    print(f"Saved summary: {out_csv}")
+        # Optional PCA and t-SNE plots of the mesh among the training latents
+        if args.save_plots:
+            latent_np = latent.detach().cpu().numpy()
+            plot_predictions(pca_coords, top, pca_coords[top], pca.transform(latent_np)[0],
+                             train_files, out_dir, out_fn="latent_space_pca.png")
+            tsne_coords = TSNE(n_components=2, perplexity=30, learning_rate=200,
+                               random_state=42).fit_transform(np.vstack([train_np, latent_np]))
+            plot_predictions(tsne_coords[:-1], top, tsne_coords[:-1][top], tsne_coords[-1],
+                             train_files, out_dir, out_fn="latent_space_tsne.png")
 
+    print(f"Saved summary: {out_csv}")
 
 if __name__ == "__main__":
     main()
