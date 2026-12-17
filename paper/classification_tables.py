@@ -13,11 +13,16 @@ Writes four files by default:
                                         latents x level -- the minimum needed to
                                         recompute everything quoted in the paper
     Table_S4_classif_by_spec_num.csv    per-class recall vs how much data each
-                                        class had, from predictions.csv
+                                        class had, from predictions.csv, plus the life
+                                        histories in each class and how often the
+                                        top-1 neighbour shares the vertebra's
+                                        life history
     Table_S5_classif_by_spec_spearmans.csv  the correlations behind Table S4
+    Table_classif_by_specimen.csv       per-specimen breakdown of the Figure 5
+                                        panels (training split only)
 
-Table 2 and Table S3 cover every run given. S4 and S5 cover run_v72 only and go
-in a subfolder of --outdir named for it.
+Table 2 and Table S3 cover every run given. S4, S5, and the per-specimen table
+cover run_v72 only and go in a subfolder of --outdir named for it.
 
 Usage
 -----
@@ -186,10 +191,70 @@ def paper_table(summary, levels=TABLE_LEVELS, latents=TABLE_LATENTS,
 
 EXCLUDE_TRAITS = ["burrowing"]   # life histories dropped as queries in S5 sensitivity rows
 
-def build_supplement(roots, outdir, quiet=False):
-    """Tables S4 and S5, from the predictions of one condition.
+# Figure 5 panels (classification_figures.py), in figure order; the per-specimen
+# table uses the same condition as the figure: training split, LOSO, latent_opt
+FIG5_PANELS = ["position_20", "life_history", "broad_taxon", "region"]
+FIG5_SPLIT = "train"
+SPEC_NAME = "Table_classif_by_specimen.csv"
 
-    S5 also repeats each correlation with EXCLUDE_TRAITS vertebrae removed as queries.
+def dist(values):
+    """'label n, label n, ...' sorted by count; empty if no labels."""
+    v = values.dropna()
+    return ", ".join(f"{k} {n}" for k, n in v.value_counts().items()) if len(v) else ""
+
+def recall(df, cat, top5=False):
+    """Mean top-1 or top-5 hit rate over rows with a true label."""
+    d = df[df[f"{cat}_true"].notna()]
+    if d.empty:
+        return np.nan
+    hits = d[f"{cat}_top5_hit"].astype(bool) if top5 else d[f"{cat}_pred"] == d[f"{cat}_true"]
+    return round(float(hits.mean()), 3)
+
+def life_history_match(df, category):
+    """Per class of `category`: the life histories of its specimens, and how often the
+    top-1 neighbour shares the vertebra's life history -- over all vertebrae, and over
+    vertebrae matched to a different class only (so same-class matches cannot
+    inflate it, i.e. cross-class ecological convergence)."""
+    def same(d):
+        d = d.dropna(subset=["life_history_true", "life_history_pred"])
+        return round(float((d["life_history_pred"] == d["life_history_true"]).mean()), 3) \
+            if len(d) else np.nan
+    rows = []
+    for cls, g in df[df[f"{category}_true"].notna()].groupby(f"{category}_true"):
+        wrong = g[g[f"{category}_pred"] != cls]
+        per_spec = g.drop_duplicates("specimen")["life_history_true"]
+        rows.append({"class": cls,
+                     "life_history_specimens": dist(per_spec),
+                     "same_life_history_top1": same(g),
+                     "n_wrong_class": len(wrong),
+                     "same_life_history_wrong_class": same(wrong)})
+    return pd.DataFrame(rows)
+
+def specimen_table(df):
+    """One row per specimen: true labels, top-1 prediction distribution, and top-1 /
+    top-5 recall for each Figure 5 panel."""
+    rows = []
+    for spec, d in df.groupby("specimen", sort=True):
+        row = {"specimen": spec,
+               "species": d["species_true"].dropna().iloc[0] if d["species_true"].notna().any() else "",
+               "n_vertebrae": len(d)}
+        for cat in FIG5_PANELS:
+            row[f"{cat}_true"] = dist(d[f"{cat}_true"])
+            row[f"{cat}_pred_top1"] = dist(d[f"{cat}_pred"])
+            row[f"{cat}_top1_recall"] = recall(d, cat)
+            row[f"{cat}_top5_recall"] = recall(d, cat, top5=True)
+        rows.append(row)
+    out = pd.DataFrame(rows)
+    key = df.groupby("specimen")["broad_taxon_true"].first().fillna("~unlabelled")
+    return (out.assign(_k=out["specimen"].map(key))
+               .sort_values(["_k", "species", "specimen"])
+               .drop(columns="_k").reset_index(drop=True))
+
+def build_supplement(roots, outdir, quiet=False):
+    """Tables S4 and S5 and the per-specimen table, from the predictions of one condition.
+
+    S4 adds life-history matching of the top-1 neighbour to each class. S5 also
+    repeats each correlation with EXCLUDE_TRAITS vertebrae removed as queries.
     """
     per_class, corr = [], []
     for res in find_results(roots, "predictions.csv", eval_level=SUPP_EVAL,
@@ -199,7 +264,13 @@ def build_supplement(roots, outdir, quiet=False):
         if sup is None or sup.empty:
             continue
         meta = {"run": res.run, "split": res.split}
-        per_class.append(sup.assign(**meta))
+        # life-history columns go into Table S4 only; S5 is computed from `sup` unchanged
+        per_class.append(sup.merge(life_history_match(df, SUPP_CATEGORY), on="class",
+                                   how="left").assign(**meta))
+        if res.split == FIG5_SPLIT:
+            specimen_table(df).to_csv(os.path.join(outdir, SPEC_NAME), index=False)
+            if not quiet:
+                print(f"Wrote {SPEC_NAME} to {outdir}")
         corr.extend(correlation_rows(sup, {**meta, "excluded": "none"}))
 
         lh = df["life_history_true"].astype(str).str.lower()
