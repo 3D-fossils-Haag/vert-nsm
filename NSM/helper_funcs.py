@@ -46,7 +46,7 @@ def convert_ply_to_vtk(input_file, output_file=None, output_dir=None, save=False
         print(f"File does not exist: {input_file}")
         return None, None
     mesh = pv.read(input_file)
-    if input_file.lower().endswith(".ply"):
+    if input_file.lower().endswith(".vtk"):
         return mesh, input_file
     if output_file is None:
         name = os.path.splitext(os.path.basename(input_file))[0] + ".vtk"
