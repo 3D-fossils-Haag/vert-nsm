@@ -264,15 +264,18 @@ def overlay_text_on_frame(frame, i, loop_sequence_names):
             cv2.putText(frame, line, (text_x, y), font, font_scale, font_color, thickness, cv2.LINE_AA)
     return frame
 
-def render_cameras(renderers, mesh_o3d, i, material, loop_sequence, n_rotations):
+def render_cameras(renderers, mesh_o3d, i, material, loop_sequence, n_rotations,
+                   center=None, radius=None, dist_factor=2.5):
     for r in renderers:
         r.scene.clear_geometry()
         r.scene.add_geometry("mesh", mesh_o3d, material)
-    # Camera setup
+    # Camera setup (center/radius can be fixed so several renders share one frame)
     pts = np.asarray(mesh_o3d.vertices)
-    center = pts.mean(axis=0)
-    r = np.linalg.norm(pts - center, axis=1).max()
-    distance = 2.5 * r
+    if center is None:
+        center = pts.mean(axis=0)
+    if radius is None:
+        radius = np.linalg.norm(pts - center, axis=1).max()
+    distance = dist_factor * radius
     elevation = np.deg2rad(30)
     # Define 4 camera positions
     angle_deg = (i /  loop_sequence) * 360 * n_rotations

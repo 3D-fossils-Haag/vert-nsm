@@ -27,6 +27,8 @@ CKPT = '2500' # TO DO: Choose the ckpt value you want to analyze results for
 LC_PATH =  TRAIN_DIR + '/latent_codes' + '/' + CKPT + '.pth'
 MODEL_PATH = TRAIN_DIR +  '/model' + '/' + CKPT + '.pth'
 
+# --- Experiments (turn on at most one) --- #
+
 # Downsample experiment: every model is scored on one common set of meshes,
 # using the partials generated once for run_v72
 downsample_experiment = False  # TO DO: Set to True if running for downsample experiment
@@ -34,16 +36,29 @@ MESH_LIST = "common_eval_meshes.json" if downsample_experiment else None
 PARTIAL_DIR = "run_v72" if downsample_experiment else TRAIN_DIR
 tag = "_common" if downsample_experiment else ""
 
-# Build other paths
-val_sum_fn = PARTIAL_DIR + "/shape_completion/meshes/partial_meshing_summary.json"
-BEST_CFG_CSV = TRAIN_DIR + "/shape_completion/fine_tuning/trial_scores.csv"  # TO DO: set to your CSV path
-LOAD_BEST_CFG_FROM_CSV = True
-split = "test"  # TO DO: Which dataset split to use - "train", "val", or "test"
-N_INF = "all"  # TO DO: Choose how many meshes to use for inference (or use "all" to run for all)
-fast_mode = True  # TO DO: Use fast mode to encode via PointNet or using 2-phase latent optimization (slow)
-FOSSIL_DIR = "perturbed/aligned_mw_surf_per_foss_cover/models"   # TO DO: None = modern partials (original behaviour)
+# Out-of-distribution experiment: score partials of specimens not in the model data,
+# paired with their ground truths by create_partial_meshes.py's summary
+ood_experiment = True   # TO DO: Set to True if running for out-of-distribution specimens
+OOD_DIR = "ood_data/lizard/eublepharidae_coleonyx_elegans_uf11258_aligned_mw_lms"   # TO DO: folder with partial/partial_meshing_summary.json
+OOD_SUMMARY = os.path.join(OOD_DIR, "partial", "partial_meshing_summary.json") if ood_experiment else None
+if ood_experiment:
+    tag = "_ood_" + os.path.basename(OOD_DIR.rstrip("/"))
+
+# Fossil experiment: score synthetic fossils (perturbed, aligned) against their intact meshes
+fossil_experiment = False   # TO DO: Set to True if running for synthetic fossils
+FOSSIL_DIR = "perturbed/aligned_mw_surf_per_foss_cover/models" if fossil_experiment else None   # TO DO: fossil folder
 LABEL_DIR = "fossilized"   # TO DO: unperturbed raw fossils (carry 'broken' labels; reference for removing alignment error)
 GRID_RUN = "fine_tuning_encoder_perturbed_aligned_mw_surf_per_foss_cover_models_pose/train"   # TO DO: grid search run to take best_cfg from
+
+assert sum([downsample_experiment, ood_experiment, fossil_experiment]) <= 1, "Turn on only one experiment"
+# --- #
+
+# Build other paths
+val_sum_fn = PARTIAL_DIR + "/shape_completion/meshes/partial_meshing_summary.json"
+LOAD_BEST_CFG_FROM_CSV = True
+split = "test"  # TO DO: Which dataset split to use - "train", "val", or "test" (ignored for ood_experiment)
+N_INF = "all"  # TO DO: Choose how many meshes to use for inference (or use "all" to run for all)
+fast_mode = True  # TO DO: Use fast mode to encode via PointNet or using 2-phase latent optimization (slow)
 BEST_CFG_CSV = TRAIN_DIR + "/shape_completion/" + (GRID_RUN if FOSSIL_DIR else "fine_tuning") + "/trial_scores.csv"
 if fast_mode:
     encoder_path = TRAIN_DIR + "/encoder/checkpoints/encoder.pt"  # TO DO: Point to encoder ckpt
@@ -105,18 +120,26 @@ for k, v in best_cfg.items():
 
 # Build validation ground truth dataset
 ds_split_keys = {"train": "list_mesh_paths", "val": "val_paths", "test": "test_paths"}
-split_key = ds_split_keys[split]
-if MESH_LIST:
+if OOD_SUMMARY:
+    mesh_paths, mesh_names = [], set()
+elif MESH_LIST:
     mesh_paths = json.load(open(MESH_LIST))
     print(f"\n\nUsing {len(mesh_paths)} meshes from {MESH_LIST}")
+    mesh_names = {strip_partial_mesh_name(p) for p in mesh_paths}
 else:
+    split_key = ds_split_keys[split]
     mesh_paths = config[split_key]
     print(f"\n\nFound {len(mesh_paths)} meshes in config['{split_key}'] (split='{split}')")
-mesh_names = {strip_partial_mesh_name(p) for p in mesh_paths}
+    mesh_names = {strip_partial_mesh_name(p) for p in mesh_paths}
 
 # Load partial meshing summary
 # Find corresponding partial meshes to use for shape completion against ground truth meshes
-if FOSSIL_DIR:
+if OOD_SUMMARY:
+    # Pair each partial with its ground truth (skip meshes where no segment was removed)
+    ood = json.load(open(OOD_SUMMARY))
+    pairs = [(m["partial"], m["ground_truth"]) for m in ood["meshes"] if m["removed_segment_ids"]]
+    print(f"\n\nFound {len(pairs)} out-of-distribution partial/ground-truth pairs in {OOD_SUMMARY}")
+elif FOSSIL_DIR:
     # Pair "<name>_fossil*.vtk" with the intact "<name>" mesh in this split
     gt_paths = {os.path.splitext(os.path.basename(p))[0]: p.replace("/home/k.wolcott/", "/home/kaubricot/Downloads/")
                 for p in mesh_paths}
@@ -132,10 +155,11 @@ else:
 outfpath = TRAIN_DIR + '/shape_completion/evaluation/'
 os.makedirs(outfpath, exist_ok=True)
 mode_name = "encoder" if fast_mode else "2phase"
-summary_df_fpath = outfpath + f"{mode_name}_{split}{tag}_chamfer.csv"
-COLS = ["mesh", "chamfer", "gt_path",
-        "intact_frac", "chamfer_intact", "l1_intact", "chamfer_filled", "l1_filled",
-        "chamfer_shape", "intact_frac_shape", "chamfer_intact_shape", "l1_intact_shape", "chamfer_filled_shape", "l1_filled_shape"]
+summary_df_fpath = outfpath + f"{mode_name}{'' if ood_experiment else '_' + split}{tag}_chamfer.csv"
+COLS = ["mesh", "chamfer", "gt_path"]
+if FOSSIL_DIR:
+    COLS += ["intact_frac", "chamfer_intact", "l1_intact", "chamfer_filled", "l1_filled",
+             "chamfer_shape", "intact_frac_shape", "chamfer_intact_shape", "l1_intact_shape", "chamfer_filled_shape", "l1_filled_shape"]
 csv_file = open(summary_df_fpath, 'w', newline='')   # new file each run, rows appended below
 csv_file.write(",".join(COLS) + "\n")
 print(f"\nSaving results to: {summary_df_fpath}")
